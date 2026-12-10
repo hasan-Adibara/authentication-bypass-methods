@@ -80,6 +80,57 @@ Defenders harden the crypto and forget the topology. The real fixes are structur
 What reframes this whole class for clients: on a banking-sector engagement the client's answer to my bypass report was "we'll fix the route" -- and the honest answer is that there were eleven sibling routes behind the same enforcement gap, because the gap was a middleware exclusion list written in 2019 when the mobile team needed a shortcut. The route was never the finding; the exception list was.
 
 **An authentication bypass is never a broken lock -- it is a door the builders forgot was a door, and your job is to walk the building reading the floor plan, not shaking handles.**
+## The dialectic: the strongest defense, stated honestly
+
+The strongest authentication defense I have encountered in production: SSO with full SAML response validation -- signature over the whole assertion with reference URI checking, strict audience and recipient validation, NotOnOrAfter windows measured in minutes, and assertion replay caching keyed on assertion ID. On top of that: step-up authentication for sensitive actions bound to the same session, server-side session invalidation on logout and password change with a distributed revocation list, and OIDC flows with exact redirect_uri string matching and state/PKCE enforced. Stated that way, token forgery dies at the signature, replay dies at the cache, and hijack dies at invalidation.
+
+The bypass evolution, honestly. Full SAML validation dies to the parser, not the crypto: XML signature wrapping exploits the gap between what the signature covers and what the application extracts -- the reference URI points at one assertion while the application reads another node entirely. Step-up dies to scope creep: the sensitive-action list is curated, and the action nobody classified -- email change, OAuth app grant, recovery-code regeneration -- carries the same account-control value without the challenge. Exact redirect_uri matching dies to the subdomain: the wildcard vanity host, the takeover-able CNAME, the open redirect one hop before the OAuth entry. Distributed revocation dies to the session store's TTL: a stolen session cookie valid until expiry requires no forgery at all, and no revocation list helps if the cookie was never enumerated as compromised.## End-to-end trace: one login, from assertion to hijack
+
+Follow one artifact: a SAML assertion issued by an IdP and consumed by a service provider.
+
+1. Assertion mint. The user authenticates at the IdP; the IdP signs an XML assertion carrying NameID, audience restriction to the SP's entity ID, a NotOnOrAfter five minutes out, and an InResponseTo bound to the SP's AuthnRequest ID.
+2. Transport. The assertion is POSTed to the SP's AssertionConsumerService URL through the user's browser. Transition: claim enters the SP's validation path.
+3. Signature check. The SP verifies the envelope signature against the IdP's certificate and checks the reference URI resolves to the assertion it reads.
+4. Condition check. Audience, recipient, and timestamps are validated; the assertion ID is checked against the replay cache.
+5. Session mint. The SP issues a session cookie bound to the NameID. Transition: identity becomes a bearer credential.
+6. Abuse. An attacker holding the cookie -- from a log, a proxy, a Referer leak -- replays it without any assertion at all.
+
+## Actor tiers: the same SSO, three opponents
+
+Script kiddie: runs the public SAML tooling against the SP's ACS endpoint with hand-edited assertions, and fails loudly -- malformed XML, expired timestamps, signature failures in the SP's logs.
+
+Organized intrusion set: obtains one legitimate assertion (phished, proxied, or replayed from a capture) and reuses it inside the validity window, from a browser fingerprint that matches the victim's.
+
+Advanced actor: targets the trust configuration rather than the assertion -- a stolen IdP signing key, a secondary IdP registered by a compromised tenant admin, or a metadata endpoint that can be poisoned.
+
+## Detection engineering artifact: Sigma for the replay window
+
+The assertion replay cache is the defense; the telemetry is its shadow. A rule for the double-consumption tell:
+
+```yaml
+title: SAML Assertion ID Consumed Twice
+status: experimental
+logsource:
+  product: sso
+  service: assertion_audit   # IdP/SP assertion consumption log
+detection:
+  selection:
+    event: assertion_consumed
+  condition: selection | count() by assertion_id > 1
+    window: 24h
+falsepositives:
+  - IdP retry after a network timeout on the POST back to the ACS
+  - load-balancer retries that replay the same form post
+level: critical
+```
+
+
+
+False-positive budget: legitimate retries are rare -- an IdP resubmits on timeout a handful of times per week per tenant, each explainable by a paired timeout record in the web tier. Everything else with a duplicate assertion ID is a replay or a caching bug, and both are incidents. The precondition is that assertion IDs are logged at consumption time; most IdPs log outcomes but not the ID itself, which turns this rule from a query into a configuration ask.
+
+## What I would hunt next
+
+Three surfaces this topic implies. Secondary IdPs: every tenant-admin-registered identity provider is a potential trust root, and I would hunt estates where the list of registered IdPs has never been reconciled against the business. Recovery flows: the password-reset and MFA-recovery paths that sit beside the SSO and validate nothing it validates -- I would map every authentication path into the session store and diff their rigor.
 
 ---
 
